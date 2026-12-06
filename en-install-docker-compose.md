@@ -4,7 +4,7 @@ The gateway runs as its own Compose stack (gateway, PostgreSQL, Valkey) next to 
 
 ## Install with the script
 
-The shortest path: `install.sh` prepares a directory with the Compose stack, `.env` and an Nginx config for the management API domain, but **starts nothing**. The script looks for a certificate for that domain on the server and, if there is none, offers to issue one (Let's Encrypt, certbot).
+The shortest path: `install.sh` prepares a directory with the Compose stack, `.env` and an Nginx config for the management API domain. The script looks for a certificate for that domain on the server and, if there is none, offers to issue one (Let's Encrypt, certbot). If the Remnawave Nginx uses the common [`upstream json`](#variant-upstream-json) setup, the script prepares its change and **only after a confirmation** starts the gateway and switches Nginx to it, keeping a copy of the config first (see [Switching Nginx with the script](#switching-nginx-with-the-script)). Without a confirmation nothing is started and Nginx is not changed.
 
 > **Warning**
 >
@@ -38,7 +38,10 @@ After the first release the script is served from `https://github.com/tr1gl1de/r
 | `--staging` | off | Let's Encrypt staging CA (the certificate is not trusted). |
 | `--lang ru\|en` | asked at start | Output language. On a terminal the script first offers `1) Русский  2) English` (default from the locale, Enter accepts); without a terminal it silently uses the locale language. |
 | `--no-color` | off | Plain output. Colors appear only on a terminal and are disabled by `NO_COLOR` and `TERM=dumb`. |
-| `--upgrade` | off | Upgrade the existing installation in `--dir` (needs `docker-compose.yml` and `.env`): backups of `docker-compose.yml`, `.env` and `nginx/gateway-api.conf` with a `.bak-<UTC time>` suffix, a new `docker-compose.yml`, only `GATEWAY_IMAGE` changes in `.env`, and keys missing from the new `.env.example` are appended with a `# added by install.sh --upgrade` comment. It does not ask for the domain and never starts or restarts anything. Works with `--version`, `--channel`, `--dir`, `--force`, `--dry-run`; `dev` only with an explicit `--channel dev` (no automatic fallback). If the image is already the target, nothing changes (unless `--force`). Cannot be combined with `--api-domain`, `--issue-cert`, `--fail-closed`. Details: [Upgrade with the script](en-operate-upgrades#upgrade-with-the-script). |
+| `--upgrade` | off | Upgrade the existing installation in `--dir` (needs `docker-compose.yml` and `.env`): backups of `docker-compose.yml`, `.env` and `nginx/gateway-api.conf` with a `.bak-<UTC time>` suffix, a new `docker-compose.yml`, only `GATEWAY_IMAGE` changes in `.env`, and keys missing from the new `.env.example` are appended with a `# added by install.sh --upgrade` comment. It does not ask for the domain and never starts or restarts anything. Works with `--version`, `--channel`, `--dir`, `--force`, `--dry-run`; `dev` only with an explicit `--channel dev` (no automatic fallback). If the image is already the target, nothing changes (unless `--force`). Cannot be combined with `--api-domain`, `--issue-cert`, `--fail-closed`, `--switch-nginx`, `--rollback-nginx`; an upgrade never touches Nginx. Details: [Upgrade with the script](en-operate-upgrades#upgrade-with-the-script). |
+| `--switch-nginx` | asked | Switch the Remnawave Nginx to the gateway (the `upstream json` setup only). On a terminal the script still shows the diff and asks; without a terminal (`--yes`, cron, a pipe) the switch happens **only** with this flag. On an existing installation without `--api-domain` it runs only the Nginx step (like `--upgrade`; the domain comes from `MANAGEMENT_TRUSTED_HOSTS`). See [Switching Nginx with the script](#switching-nginx-with-the-script). |
+| `--no-switch-nginx` | off | Do not ask about switching: the change is only prepared in `nginx/remnawave-nginx.conf.gateway` and `nginx/remnawave-nginx.diff`. |
+| `--rollback-nginx` | off | Restore the Remnawave Nginx config from before the first switch by the script: shows the diff, asks (`--yes` is required without a terminal), restores the file in place, `nginx -t`, Nginx reload. The gateway is not stopped. Works with `--dir` and `--dry-run`. |
 | `--yes` | off | No prompts: defaults, fails if the domain is missing. |
 
 ### What the script does
@@ -47,9 +50,33 @@ After the first release the script is served from `https://github.com/tr1gl1de/r
 - Downloads `docker-compose.yml` and `.env.example`, creates `.env` (mode 600, directory 700) with a random `POSTGRES_PASSWORD`, the domain in `MANAGEMENT_TRUSTED_HOSTS` and the pinned image.
 - Detects the `remnawave-network` network, the `*subscription-page*` container (address and port) and `CUSTOM_SUB_PREFIX` from the Remnawave `.env`. When there are several candidates (containers, certificates) it shows a numbered choice in a terminal; Enter accepts the best one.
 - Writes `nginx/gateway-api.conf`: the management domain server (`/api/v1/` only, `limit_req`, proxy to `127.0.0.1:3021`, everything else `404`).
-- Validates with `docker compose config -q` and prints at most three steps: certificate (if none found), Nginx (manual), `docker compose up -d`.
+- Validates with `docker compose config -q`.
+- Finds the Remnawave Nginx config and, if it is the `upstream json` setup, prepares its change and asks whether to apply it now ([Switching Nginx with the script](#switching-nginx-with-the-script)).
+- Prints the next steps: certificate (if none found), starting the gateway, switching Nginx with one command (when prepared but not applied) or by hand (when the config is not recognized); after a switch, the subscription check and the rollback command.
 
-What it does **not** do: start the stack, touch the Nginx configuration or Remnawave files, reload Nginx (you configure Nginx yourself; a ready reference is in `nginx/gateway-api.conf`), or install packages. After starting, create a token and switch the subscription Nginx as described in [Switch the Remnawave Nginx](#4-switch-the-remnawave-nginx-to-the-gateway).
+What it does **not** do: change Remnawave files other than the Nginx config in the recognized setup, and that only after a confirmation; touch an Nginx config of any other structure (it prints a link to the [manual switch](#4-switch-the-remnawave-nginx-to-the-gateway); the reference API block is in `nginx/gateway-api.conf`); stop Nginx; install packages.
+
+### Switching Nginx with the script
+
+The script automates only the [`upstream json` variant](#variant-upstream-json): the Remnawave Nginx config has `upstream json { server 127.0.0.1:3010; }`, and the `location /` of the subscription `server` block contains `proxy_pass http://json;`, `proxy_read_timeout`, `proxy_intercept_errors on;` and `error_page ... @redirect;` exactly once each. With any other structure the script changes and writes nothing; it prints the reason and a link to the [manual switch](#4-switch-the-remnawave-nginx-to-the-gateway). It never guesses.
+
+1. **Detection.** A running container whose name contains `nginx` and which mounts a file at `/etc/nginx/conf.d/*.conf` or `/etc/nginx/nginx.conf` (`docker inspect`, `Mounts`); the fallback is `<Remnawave directory>/nginx.conf` if exactly one Nginx container mounts it. The container must use the host network (`network_mode: host`); otherwise `127.0.0.1` upstreams would point into the container and the automatic switch is refused. An Nginx installed directly on the host (not in Docker) is not switched by the script.
+2. **Preparation** (the original is only read). The install directory gets `nginx/remnawave-nginx.conf.gateway` (the whole new config) and `nginx/remnawave-nginx.diff` (the difference). The changes are those of the [`upstream json` variant](#variant-upstream-json); for fail-closed (`FAIL_OPEN_ENABLED=false`) there is no `backup` and `proxy_next_upstream off` is used. The management API `server` block is added before the `default_server` block (or at the end) only if a certificate for the domain was found and is visible inside the Nginx container through its mounts (for example `/opt/remnawave/ssl` → `/etc/nginx/ssl`); if it is the same file as the subscription domain's, its `ssl_*` lines are copied as they are. Otherwise the API block is not added, the script warns, and you add it from `nginx/gateway-api.conf` by hand. Changed places are marked with `# remnawave-subscription-gateway: …` comments: a second run sees them and changes nothing.
+3. **Question.** On a terminal the script shows the diff and asks `Переключить Nginx Remnawave на шлюз сейчас? [y/N]` (switch the Remnawave Nginx to the gateway now?), default No. Without a terminal the switch happens only with `--switch-nginx`; `--no-switch-nginx` skips the question.
+4. **The gateway must be ready**: `curl -fsS http://127.0.0.1:3021/readyz`. If it is not running, the script asks `Запустить шлюз сейчас (docker compose up -d)? [Y/n]` (start the gateway now?) and waits up to 60 seconds for readiness. If the gateway never becomes ready, Nginx is not changed.
+5. **Copy first**: `<config>.pre-gateway-<UTC time>` (`cp -p`); the path is recorded in `.nginx-backup` in the install directory. If a record already exists, the rollback keeps pointing to the first copy, the config from before the first run.
+6. **In-place replacement**: the new config is written into the same file (same inode, owner and mode; a single file bind-mounted into a container must not be replaced by a rename).
+7. **Test**: `docker exec <container> nginx -t`. If it fails, the original is restored from the copy at once, Nginx is not reloaded, the script prints the `nginx -t` output and exits with an error. If it passes, `nginx -s reload`.
+8. At the end the script prints the command to check a subscription through the gateway and the rollback command.
+
+Switching later and rolling back:
+
+```bash
+sudo bash install.sh --switch-nginx      # prepare again, show the diff, ask, switch
+sudo bash install.sh --rollback-nginx    # restore the config from before the first switch, nginx -t, reload
+```
+
+Both accept `--dir` if the installation is not in `/opt/subscription-gateway`. The rollback shows the "now → copy" diff and asks for confirmation (`--yes` is required without a terminal); it does not stop the gateway. If `nginx -t` fails after the restore (meaning the copy itself does not suit the current Nginx), the script reports it loudly, leaves the file restored and does not reload Nginx. After a successful rollback the `.nginx-backup` record is renamed to `.nginx-backup.rolled-back-<time>`. `--upgrade` never touches Nginx.
 
 ### Certificate discovery
 
@@ -217,7 +244,7 @@ docker inspect <nginx-container> --format '{{range .Mounts}}{{.Source}} -> {{.De
 
 The line ending in `.../conf.d/default.conf` (or naming your `nginx.conf`) has the path on the server on its left. Back it up first: `cp -a nginx.conf nginx.conf.pre-gateway`.
 
-If your `nginx.conf` sends subscriptions through `upstream json { server 127.0.0.1:3010; }` (a common Subscription Page setup), go straight to the [`upstream json` variant](#variant-upstream-json): the changes there are shorter.
+If your `nginx.conf` sends subscriptions through `upstream json { server 127.0.0.1:3010; }` (a common Subscription Page setup), go straight to the [`upstream json` variant](#variant-upstream-json): the changes there are shorter, and the [install script](#switching-nginx-with-the-script) can make them.
 
 **What to change.** Below is the difference between a typical Remnawave `nginx.conf` and the same file after the gateway is connected in fail-open mode (red `-` lines are removed, green `+` lines are added; your line numbers will differ):
 
@@ -624,7 +651,9 @@ upstream json {
 }
 ```
 
-Then the subscription `server` block barely changes; there are three edits (domains and certificate paths below are examples, use your own):
+The install script can make these edits itself, with a copy of the original, a confirmation, `nginx -t`, automatic restore on failure and a rollback command (`sudo bash install.sh --switch-nginx`, details in [Switching Nginx with the script](#switching-nginx-with-the-script)). Below is the same for a manual switch.
+
+The subscription `server` block barely changes; there are three edits (domains and certificate paths below are examples, use your own). The `# remnawave-subscription-gateway: …` lines are marker comments the script uses to recognize an applied change; you may leave them out when editing by hand:
 
 1. **`upstream json`**: the gateway `127.0.0.1:3020` becomes the first server and the Subscription Page `127.0.0.1:3010` stays as `backup`. If the gateway is down, subscriptions keep working directly, without blocks (fail-open). For fail-closed, remove the `backup` line.
 2. **The subscription domain's `location /`**: everything up to `proxy_send_timeout` stays; `proxy_read_timeout 60s`, `proxy_intercept_errors on` and `error_page ... @redirect` are replaced by short timeouts, `proxy_next_upstream error timeout` and `proxy_intercept_errors off`. The `location @redirect` block may stay; it is simply no longer used.
@@ -633,24 +662,26 @@ Then the subscription `server` block barely changes; there are three edits (doma
 ```diff
 --- a/nginx.conf
 +++ b/nginx.conf
-@@ -3,7 +3,9 @@
+@@ -3,7 +3,10 @@
  map $http_upgrade $connection_upgrade { default upgrade; "" close; }
 
  upstream json {
 -    server 127.0.0.1:3010;
++    # remnawave-subscription-gateway: the gateway first, Subscription Page as backup (fail-open)
 +    server 127.0.0.1:3020 max_fails=1 fail_timeout=5s;
 +    server 127.0.0.1:3010 backup;
 +    keepalive 32;
  }
 
  server {
-@@ -28,9 +30,11 @@
+@@ -28,9 +31,12 @@
          proxy_set_header X-Forwarded-Host $host;
          proxy_set_header X-Forwarded-Port $server_port;
          proxy_send_timeout 60s;
 -        proxy_read_timeout 60s;
 -        proxy_intercept_errors on;
 -        error_page 400 404 500 502 @redirect;
++        # remnawave-subscription-gateway: gateway responses reach the client unchanged (no error_page @redirect)
 +        proxy_connect_timeout 1s;
 +        proxy_read_timeout 15s;
 +        proxy_next_upstream error timeout;
@@ -659,10 +690,11 @@ Then the subscription `server` block barely changes; there are three edits (doma
      }
 
      location @redirect {
-@@ -38,6 +42,36 @@
+@@ -38,6 +44,37 @@
      }
  }
 
++# remnawave-subscription-gateway: management API, only /api/v1/ to 127.0.0.1:3021
 +server {
 +    server_name gateway-api.example.com;
 +    listen 443 ssl;
@@ -706,6 +738,7 @@ Then the subscription `server` block barely changes; there are three edits (doma
 map $http_upgrade $connection_upgrade { default upgrade; "" close; }
 
 upstream json {
+    # remnawave-subscription-gateway: the gateway first, Subscription Page as backup (fail-open)
     server 127.0.0.1:3020 max_fails=1 fail_timeout=5s;
     server 127.0.0.1:3010 backup;
     keepalive 32;
@@ -733,6 +766,7 @@ server {
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Forwarded-Port $server_port;
         proxy_send_timeout 60s;
+        # remnawave-subscription-gateway: gateway responses reach the client unchanged (no error_page @redirect)
         proxy_connect_timeout 1s;
         proxy_read_timeout 15s;
         proxy_next_upstream error timeout;
@@ -745,6 +779,7 @@ server {
     }
 }
 
+# remnawave-subscription-gateway: management API, only /api/v1/ to 127.0.0.1:3021
 server {
     server_name gateway-api.example.com;
     listen 443 ssl;
