@@ -1,0 +1,248 @@
+# Установка через Docker Compose
+
+Полная пошаговая установка шлюза как отдельного Compose-стека: шлюз, PostgreSQL и Valkey. Требуется только Docker с Compose; Rust toolchain и исходники не нужны. Стек не зависит от Compose-проекта Remnawave и лишь подключается к его Docker-сети, чтобы добраться до Subscription Page.
+
+> **Внимание**
+>
+> Стабильных релизов пока нет. Ссылки на «последний релиз» ниже заработают после первого релиза `v*.*.*`. До тех пор берите файлы из ветки `dev` (см. [До первого стабильного релиза](#до-первого-стабильного-релиза)); образ `dev` предназначен только для тестирования.
+
+## Требования
+
+- Docker с плагином Compose.
+- Работающая установка Remnawave, Docker-сеть которой видна в `docker network ls` (по умолчанию `remnawave-network`).
+- Домен для API управления (например, `gateway-api.example.com`), см. [TLS](integrate-tls).
+
+## 1. Скачайте файлы релиза
+
+После первого стабильного релиза файлы релиза всегда доступны под фиксированными именами по адресу `https://github.com/tr1gl1de/remnawave-subscription-gateway/releases/latest/download/`:
+
+| Файл | Содержимое |
+|---|---|
+| `remnawave-subscription-gateway.tar.gz` | Архив: `docker-compose.yml`, `.env.example` (в нём `GATEWAY_IMAGE` уже закреплён на версии этого релиза), `nginx/` и `openapi/`. |
+| `docker-compose.yml` | Только Compose-файл. |
+| `.env.example` | Только шаблон переменных окружения. |
+| `SHA256SUMS` | Контрольные суммы перечисленных файлов. |
+
+```bash
+mkdir -p /opt/subscription-gateway && cd /opt/subscription-gateway
+BASE=https://github.com/tr1gl1de/remnawave-subscription-gateway/releases/latest/download
+curl -fsSLO "$BASE/remnawave-subscription-gateway.tar.gz"
+curl -fsSLO "$BASE/SHA256SUMS"
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf remnawave-subscription-gateway.tar.gz --strip-components=1
+```
+
+Если нужны только два файла, скачайте `docker-compose.yml` и `.env.example` таким же образом вместо архива и выполните ту же проверку `sha256sum`.
+
+### До первого стабильного релиза
+
+Возьмите файлы из ветки `dev` и используйте образ `dev`. Это только для тестирования:
+
+```bash
+mkdir -p /opt/subscription-gateway && cd /opt/subscription-gateway
+BASE=https://raw.githubusercontent.com/tr1gl1de/remnawave-subscription-gateway/dev/deploy
+curl -fsSLO "$BASE/docker-compose.yml"
+curl -fsSLO "$BASE/.env.example"
+```
+
+Затем задайте в `.env` `GATEWAY_IMAGE=ghcr.io/tr1gl1de/remnawave-subscription-gateway:dev`. Теги `dev` и `sha-*` нельзя использовать в продакшене.
+
+## 2. Настройте `.env`
+
+```bash
+cp .env.example .env && chmod 600 .env
+openssl rand -hex 32     # POSTGRES_PASSWORD
+openssl rand -hex 32     # optional MANAGEMENT_API_TOKEN (bootstrap only)
+```
+
+Отредактируйте `.env`: задайте `GATEWAY_IMAGE` (в продакшене закреплённую версию), `POSTGRES_PASSWORD` (пароля по умолчанию нет; Valkey работает без пароля в приватной сети), `REMNAWAVE_NETWORK` и `REMNAWAVE_SUBSCRIPTION_URL`, если они отличаются от значений по умолчанию, а также `MANAGEMENT_TRUSTED_HOSTS` с вашим доменом API. Каждая переменная описана в разделе [Переменные окружения](configure-environment).
+
+Убедитесь, что сеть Remnawave существует под именем из `REMNAWAVE_NETWORK`:
+
+```bash
+docker network ls | grep remnawave-network
+```
+
+### `docker-compose.yml`
+
+```yaml
+# Remnawave Subscription Gateway: independent stack, separate from the Remnawave compose.
+# Usage: cp .env.example .env && edit .env && docker compose up -d
+# Never run `docker compose down -v` on an installation with data: it deletes the volumes.
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: {max-size: 20m, max-file: '3'}
+
+services:
+  gateway:
+    image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE in .env}
+    restart: unless-stopped
+    <<: *logging
+    env_file: .env
+    environment:
+      BIND_HOST: 0.0.0.0
+      SUBSCRIPTION_PORT: 3020
+      MANAGEMENT_PORT: 3021
+      # Built from POSTGRES_PASSWORD so the secret lives in one place. Set DATABASE_URL in .env for an external DB.
+      DATABASE_URL: ${DATABASE_URL:-postgresql://gateway:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/gateway}
+      REDIS_URL: ${REDIS_URL:-redis://valkey:6379/0}
+    # Loopback only: Nginx on the host (or in host network mode) reaches these.
+    ports: ['127.0.0.1:3020:3020', '127.0.0.1:3021:3021']
+    networks: [gateway-private, remnawave-network]
+    # No depends_on on purpose: the gateway must start and serve (fail-open/closed) even when storage is down.
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', '-o', '/dev/null', 'http://127.0.0.1:3021/healthz']
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+
+  postgres:
+    image: postgres:18.6
+    restart: unless-stopped
+    <<: *logging
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_DB: gateway
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      TZ: UTC
+    volumes: [pg-data:/var/lib/postgresql]
+    networks: [gateway-private]
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'gateway', '-d', 'gateway']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  valkey:
+    image: valkey/valkey:9.1.2-alpine
+    restart: unless-stopped
+    <<: *logging
+    command: ['valkey-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory', '64mb', '--maxmemory-policy', 'allkeys-lru']
+    volumes: [valkey-data:/data]
+    networks: [gateway-private]
+    healthcheck:
+      test: ['CMD', 'valkey-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+networks:
+  # internal: no external routing; postgres and valkey are unreachable from outside.
+  gateway-private: {internal: true}
+  # Pre-existing Remnawave network, needed to reach the Subscription Page.
+  remnawave-network:
+    external: true
+    name: ${REMNAWAVE_NETWORK:-remnawave-network}
+
+volumes:
+  pg-data:
+  valkey-data:
+```
+
+### `.env.example`
+
+```bash
+# Remnawave Subscription Gateway: copy to .env (chmod 600) and edit. Never commit .env.
+# Values below are the gateway's own defaults unless marked REQUIRED.
+
+# --- Image (REQUIRED) ---------------------------------------------------------
+# Pin a version tag in production (e.g. :0.1.0); release bundles come with this line already
+# pinned to their version. :dev and :sha-<short sha> are development builds for testing only.
+GATEWAY_IMAGE=ghcr.io/tr1gl1de/remnawave-subscription-gateway:VERSION
+
+# --- Remnawave topology -------------------------------------------------------
+# Name of the existing Remnawave docker network (docker network ls).
+REMNAWAVE_NETWORK=remnawave-network
+# Where the real Subscription Page listens, reachable from the gateway container.
+REMNAWAVE_SUBSCRIPTION_URL=http://remnawave-subscription-page:3010
+# Mirror of Remnawave CUSTOM_SUB_PREFIX if you use one (for example: sub). Empty = none.
+SUBSCRIPTION_PATH_PREFIX=
+
+# --- Secrets (REQUIRED) -------------------------------------------------------
+# Generate: openssl rand -hex 32   (hex only: safe inside a URL, no escaping needed)
+POSTGRES_PASSWORD=REPLACE_WITH_OPENSSL_RAND_HEX_32
+# DATABASE_URL is derived in docker-compose.yml from POSTGRES_PASSWORD, equivalent to:
+#   postgresql://gateway:<POSTGRES_PASSWORD>@postgres:5432/gateway
+# Set DATABASE_URL / REDIS_URL here only to use external storage (then the bundled service is unused).
+# DATABASE_URL=
+# REDIS_URL=redis://valkey:6379/0
+
+# Optional bootstrap token (min 32 chars: openssl rand -hex 32). Leave empty and create the
+# first token with `docker compose exec gateway gateway token:create` instead.
+MANAGEMENT_API_TOKEN=
+
+# --- Outage policy ------------------------------------------------------------
+# true: unknown block decision -> proxy to Remnawave (users stay connected).
+# false: unknown decision -> 503. Management/token endpoints always fail closed.
+FAIL_OPEN_ENABLED=true
+# Request with a malformed HWID header: passthrough (default) or enforce.
+MALFORMED_HWID_POLICY=passthrough
+# Add a marker header to blocked responses.
+BLOCKED_MARKER_HEADER=true
+# Placeholder format rules checked before the built-in Remnawave defaults; mirror custom
+# panel response rules here. Formats: base64, raw, xray-json, mihomo, singbox. Empty = built-ins only.
+# CLIENT_FORMAT_RULES='[{"pattern":"^happ","format":"xray-json"}]'
+CLIENT_FORMAT_RULES=
+
+# --- Startup ------------------------------------------------------------------
+# Run pending migrations in the background on start. Upgrades need no manual step.
+AUTO_MIGRATE=true
+
+# --- Cache --------------------------------------------------------------------
+L1_CACHE_TTL_SECONDS=5
+L1_CACHE_MAX_ENTRIES=100000
+L2_CACHE_TTL_SECONDS=60
+
+# --- Storage timeouts and limits ----------------------------------------------
+VALKEY_TIMEOUT_MS=100
+DATABASE_TIMEOUT_MS=200
+DATABASE_MAX_CONNECTIONS=5
+LOOKUP_DEADLINE_MS=300
+CIRCUIT_BREAKER_FAILURES=5
+CIRCUIT_BREAKER_COOLDOWN_MS=5000
+
+# --- Upstream (Remnawave Subscription Page) -----------------------------------
+UPSTREAM_CONNECT_TIMEOUT_MS=2000
+UPSTREAM_REQUEST_TIMEOUT_MS=10000
+UPSTREAM_MAX_BODY_BYTES=1048576
+
+# --- Observability and docs ---------------------------------------------------
+LOG_LEVEL=info
+# /metrics is served on the management port; never expose it publicly through Nginx.
+METRICS_ENABLED=true
+OPENAPI_UI_ENABLED=false
+# Host names Nginx forwards to the management API (comma-separated). Loopback is always allowed.
+MANAGEMENT_TRUSTED_HOSTS=gateway-api.example.com
+
+# --- Ports / bind: set by docker-compose.yml, change them there ---------------
+# BIND_HOST=0.0.0.0   SUBSCRIPTION_PORT=3020   MANAGEMENT_PORT=3021
+```
+
+## 3. Запустите
+
+```bash
+docker compose config -q && docker compose up -d
+docker compose ps
+```
+
+Шлюз слушает только loopback: порт подписки `3020`, порт управления `3021`. PostgreSQL и Valkey остаются в приватной сети. Миграции выполняются автоматически (`AUTO_MIGRATE=true`); шлюз запускается, даже если хранилище ещё не готово.
+
+Никогда не выполняйте `docker compose down -v` на установке с данными: это удалит тома.
+
+## 4. Проверьте состояние и создайте токен
+
+```bash
+curl -fsS http://127.0.0.1:3021/healthz     # liveness
+curl -fsS http://127.0.0.1:3021/readyz      # JSON shows schemaReady, managementReady
+docker compose exec gateway gateway token:create     # skip if MANAGEMENT_API_TOKEN is set
+```
+
+Смысл полей готовности описан в разделе [Состояние и метрики](operate-health), токены — в разделе [Аутентификация](api-authentication). Удалите `MANAGEMENT_API_TOKEN` из `.env` после первого запуска: он нужен только для инициализации пустой установки.
+
+## Дальнейшие шаги
+
+- Направьте трафик через Nginx и откройте API управления: [интеграция с Remnawave](integrate-remnawave) и [TLS](integrate-tls).
+- Закрепление версии, обновление, резервное копирование и откат: [Обновления](operate-upgrades).
+- Заблокируйте первое устройство: [Быстрый старт](quickstart#5-заблокируйте-устройство).
