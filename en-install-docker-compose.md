@@ -38,6 +38,7 @@ After the first release the script is served from `https://github.com/tr1gl1de/r
 | `--staging` | off | Let's Encrypt staging CA (the certificate is not trusted). |
 | `--lang ru\|en` | asked at start | Output language. On a terminal the script first offers `1) Русский  2) English` (default from the locale, Enter accepts); without a terminal it silently uses the locale language. |
 | `--no-color` | off | Plain output. Colors appear only on a terminal and are disabled by `NO_COLOR` and `TERM=dumb`. |
+| `--upgrade` | off | Upgrade the existing installation in `--dir` (needs `docker-compose.yml` and `.env`): backups of `docker-compose.yml`, `.env` and `nginx/gateway-api.conf` with a `.bak-<UTC time>` suffix, a new `docker-compose.yml`, only `GATEWAY_IMAGE` changes in `.env`, and keys missing from the new `.env.example` are appended with a `# added by install.sh --upgrade` comment. It does not ask for the domain and never starts or restarts anything. Works with `--version`, `--channel`, `--dir`, `--force`, `--dry-run`; `dev` only with an explicit `--channel dev` (no automatic fallback). If the image is already the target, nothing changes (unless `--force`). Cannot be combined with `--api-domain`, `--issue-cert`, `--fail-closed`. Details: [Upgrade with the script](en-operate-upgrades#upgrade-with-the-script). |
 | `--yes` | off | No prompts: defaults, fails if the domain is missing. |
 
 ### What the script does
@@ -208,34 +209,412 @@ Migrations run automatically at start. Never run `docker compose down -v` on an 
 
 Remnawave itself (panel, nodes, Subscription Page) does not change, and users keep their subscription URLs. Only Nginx changes: the subscription domain is proxied to the gateway (`127.0.0.1:3020`), with the Subscription Page as the backup server.
 
-Back up the Nginx configuration and replace the subscription upstream:
+**Which file to change.** It is the `nginx.conf` of your Remnawave installation, the file mounted into the Nginx container. In the [reference example](https://github.com/tr1gl1de/remnawave-subscription-gateway/tree/dev/examples/remnawave) it sits next to the Remnawave `docker-compose.yml` and is mounted by the line `./nginx.conf:/etc/nginx/conf.d/default.conf:ro` into the `remnawave-nginx` container; the installation directory on your server is not fixed by the documentation. To find the file (use the name of your Nginx container from `docker ps`):
+
+```bash
+docker inspect <nginx-container> --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'
+```
+
+The line ending in `.../conf.d/default.conf` (or naming your `nginx.conf`) has the path on the server on its left. Back it up first: `cp -a nginx.conf nginx.conf.pre-gateway`.
+
+**What to change.** Below is the difference between a typical Remnawave `nginx.conf` and the same file after the gateway is connected in fail-open mode (red `-` lines are removed, green `+` lines are added; your line numbers will differ):
+
+1. Subscription upstream: instead of the single `subscription_page` (`127.0.0.1:3010`), a `subscription_gateway` is declared: the gateway `127.0.0.1:3020` first, with the Subscription Page (`3010`) kept as the `backup` server. The same hunk adds the `gateway_management` upstream (management port `3021`) and the `limit_req_zone gateway_api` rate-limit zone for the API.
+2. In the subscription domain's `location /`, `proxy_pass` now points to `http://subscription_gateway`.
+3. The same `location` gets short timeouts and `proxy_next_upstream error timeout` with two tries (when the gateway fails, the request goes to the backup server), `proxy_intercept_errors` is turned off, and the error interception through `error_page ... @redirect` and the `location @redirect` itself are removed: gateway responses must reach the client as they are.
+4. A new `server` block for the management API domain (`gateway-api.example.com`) is added at the end: it serves only `/api/v1/` and proxies to `127.0.0.1:3021`. Replace the domain and the certificate paths with yours.
+
+```diff
+--- a/nginx.conf
++++ b/nginx.conf
+@@ -13,7 +13,13 @@
+     "REPLACE_WITH_RANDOM_GATE" "panel_gate=REPLACE_WITH_RANDOM_GATE; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=31536000";
+ }
+ upstream remnawave { server 127.0.0.1:3000; }
+-upstream subscription_page { server 127.0.0.1:3010; keepalive 32; }
++upstream subscription_gateway {
++    server 127.0.0.1:3020 max_fails=1 fail_timeout=5s;
++    server 127.0.0.1:3010 backup;
++    keepalive 32;
++}
++upstream gateway_management { server 127.0.0.1:3021; keepalive 16; }
++limit_req_zone $binary_remote_addr zone=gateway_api:10m rate=20r/s;
+ log_format subscription_safe '$remote_addr $request_method $status $request_time';
+ server {
+     listen 443 ssl;
+@@ -60,7 +66,7 @@
+     access_log /var/log/nginx/access.log subscription_safe;
+     # Error logs may still contain request URI; restrict access and retention.
+     location / {
+-        proxy_pass http://subscription_page;
++        proxy_pass http://subscription_gateway;
+         proxy_http_version 1.1;
+         proxy_set_header Host $host;
+         proxy_set_header Connection "";
+@@ -69,10 +75,39 @@
+         proxy_set_header X-Forwarded-Proto $scheme;
+         proxy_set_header X-Forwarded-Host $host;
+         proxy_set_header X-Forwarded-Port $server_port;
+-        proxy_read_timeout 60s;
+-        proxy_intercept_errors on;
+-        error_page 400 404 500 502 @redirect;
++        proxy_connect_timeout 1s;
++        proxy_read_timeout 15s;
++        proxy_next_upstream error timeout;
++        proxy_next_upstream_tries 2;
++        proxy_intercept_errors off;
+     }
+-    location @redirect { return 444; }
+ }
+ server { listen 443 ssl default_server; server_name _; ssl_reject_handshake on; }
++
++server {
++    listen 443 ssl;
++    http2 on;
++    server_name gateway-api.example.com;
++    ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
++    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
++    client_max_body_size 256k;
++    access_log /var/log/nginx/access.log subscription_safe;
++    location /api/v1/ {
++        # Optional: allow 203.0.113.10; deny all;
++        limit_req zone=gateway_api burst=40 nodelay;
++        limit_req_status 429;
++        proxy_pass http://gateway_management;
++        proxy_http_version 1.1;
++        proxy_set_header Host $host;
++        proxy_set_header Connection "";
++        proxy_set_header Authorization $http_authorization;
++        proxy_set_header X-Real-IP $remote_addr;
++        proxy_set_header X-Forwarded-For $remote_addr;
++        proxy_set_header X-Forwarded-Proto $scheme;
++        proxy_connect_timeout 2s;
++        proxy_read_timeout 10s;
++        proxy_intercept_errors off;
++        proxy_next_upstream off;
++    }
++    location / { return 404; }
++}
+```
+
+For fail-closed mode (blocks are never bypassed) the differences are: `subscription_gateway` has no `127.0.0.1:3010` backup server, and `proxy_next_upstream off` replaces `proxy_next_upstream error timeout` and `proxy_next_upstream_tries`. Choosing the mode and how it relates to `FAIL_OPEN_ENABLED` is described in [Outage policy](en-configure-outage-policy).
+
+<details><summary>Difference for fail-closed mode</summary>
+
+```diff
+--- a/nginx.conf
++++ b/nginx.conf
+@@ -13,7 +13,12 @@
+     "REPLACE_WITH_RANDOM_GATE" "panel_gate=REPLACE_WITH_RANDOM_GATE; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=31536000";
+ }
+ upstream remnawave { server 127.0.0.1:3000; }
+-upstream subscription_page { server 127.0.0.1:3010; keepalive 32; }
++upstream subscription_gateway {
++    server 127.0.0.1:3020 max_fails=1 fail_timeout=5s;
++    keepalive 32;
++}
++upstream gateway_management { server 127.0.0.1:3021; keepalive 16; }
++limit_req_zone $binary_remote_addr zone=gateway_api:10m rate=20r/s;
+ log_format subscription_safe '$remote_addr $request_method $status $request_time';
+ server {
+     listen 443 ssl;
+@@ -60,7 +65,7 @@
+     access_log /var/log/nginx/access.log subscription_safe;
+     # Error logs may still contain request URI; restrict access and retention.
+     location / {
+-        proxy_pass http://subscription_page;
++        proxy_pass http://subscription_gateway;
+         proxy_http_version 1.1;
+         proxy_set_header Host $host;
+         proxy_set_header Connection "";
+@@ -69,10 +74,38 @@
+         proxy_set_header X-Forwarded-Proto $scheme;
+         proxy_set_header X-Forwarded-Host $host;
+         proxy_set_header X-Forwarded-Port $server_port;
+-        proxy_read_timeout 60s;
+-        proxy_intercept_errors on;
+-        error_page 400 404 500 502 @redirect;
++        proxy_connect_timeout 1s;
++        proxy_read_timeout 15s;
++        proxy_next_upstream off;
++        proxy_intercept_errors off;
+     }
+-    location @redirect { return 444; }
+ }
+ server { listen 443 ssl default_server; server_name _; ssl_reject_handshake on; }
++
++server {
++    listen 443 ssl;
++    http2 on;
++    server_name gateway-api.example.com;
++    ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
++    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
++    client_max_body_size 256k;
++    access_log /var/log/nginx/access.log subscription_safe;
++    location /api/v1/ {
++        # Optional: allow 203.0.113.10; deny all;
++        limit_req zone=gateway_api burst=40 nodelay;
++        limit_req_status 429;
++        proxy_pass http://gateway_management;
++        proxy_http_version 1.1;
++        proxy_set_header Host $host;
++        proxy_set_header Connection "";
++        proxy_set_header Authorization $http_authorization;
++        proxy_set_header X-Real-IP $remote_addr;
++        proxy_set_header X-Forwarded-For $remote_addr;
++        proxy_set_header X-Forwarded-Proto $scheme;
++        proxy_connect_timeout 2s;
++        proxy_read_timeout 10s;
++        proxy_intercept_errors off;
++        proxy_next_upstream off;
++    }
++    location / { return 404; }
++}
+```
+
+</details>
+
+<details><summary>Full nginx.conf after the changes (fail-open)</summary>
 
 ```nginx
-# before
-upstream subscription_page { server 127.0.0.1:3010; keepalive 32; }
-
-# after: gateway first, Subscription Page as backup (fail-open mode)
+server_names_hash_bucket_size 64;
+ssl_protocols TLSv1.2 TLSv1.3;
+gzip_vary on;
+gzip_proxied any;
+gzip_types application/json application/javascript text/plain text/css;
+map $http_upgrade $connection_upgrade { default upgrade; "" close; }
+# Illustrative access gate only, not a substitute for application authentication.
+map $cookie_panel_gate $auth_cookie { default 0; "REPLACE_WITH_RANDOM_GATE" 1; }
+map $arg_panel_gate $auth_query { default 0; "REPLACE_WITH_RANDOM_GATE" 1; }
+map "$auth_cookie$auth_query" $authorized { default 0; ~1 1; }
+map $arg_panel_gate $set_cookie_header {
+    default "";
+    "REPLACE_WITH_RANDOM_GATE" "panel_gate=REPLACE_WITH_RANDOM_GATE; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=31536000";
+}
+upstream remnawave { server 127.0.0.1:3000; }
 upstream subscription_gateway {
     server 127.0.0.1:3020 max_fails=1 fail_timeout=5s;
     server 127.0.0.1:3010 backup;
     keepalive 32;
 }
+upstream gateway_management { server 127.0.0.1:3021; keepalive 16; }
+limit_req_zone $binary_remote_addr zone=gateway_api:10m rate=20r/s;
+log_format subscription_safe '$remote_addr $request_method $status $request_time';
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name panel.example.com;
+    ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    access_log off;
+    add_header Set-Cookie $set_cookie_header;
+    location / {
+        if ($authorized = 0) { return 444; }
+        proxy_pass http://remnawave;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+        proxy_read_timeout 60s;
+    }
+    location ^~ /oauth2/ {
+        if ($arg_code = "") { return 444; }
+        if ($arg_state = "") { return 444; }
+        proxy_pass http://remnawave;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+    }
+}
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name sub.example.com sub-alt.example.com;
+    ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    gzip on;
+    access_log /var/log/nginx/access.log subscription_safe;
+    # Error logs may still contain request URI; restrict access and retention.
+    location / {
+        proxy_pass http://subscription_gateway;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 15s;
+        proxy_next_upstream error timeout;
+        proxy_next_upstream_tries 2;
+        proxy_intercept_errors off;
+    }
+}
+server { listen 443 ssl default_server; server_name _; ssl_reject_handshake on; }
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name gateway-api.example.com;
+    ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    client_max_body_size 256k;
+    access_log /var/log/nginx/access.log subscription_safe;
+    location /api/v1/ {
+        # Optional: allow 203.0.113.10; deny all;
+        limit_req zone=gateway_api burst=40 nodelay;
+        limit_req_status 429;
+        proxy_pass http://gateway_management;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 10s;
+        proxy_intercept_errors off;
+        proxy_next_upstream off;
+    }
+    location / { return 404; }
+}
 ```
 
-and in the subscription domain's `location`:
+</details>
+
+<details><summary>Full nginx.conf after the changes (fail-closed)</summary>
 
 ```nginx
-proxy_pass http://subscription_gateway;    # was: http://subscription_page
-proxy_connect_timeout 1s;
-proxy_read_timeout 15s;
-proxy_next_upstream error timeout;
-proxy_next_upstream_tries 2;
-proxy_intercept_errors off;
+server_names_hash_bucket_size 64;
+ssl_protocols TLSv1.2 TLSv1.3;
+gzip_vary on;
+gzip_proxied any;
+gzip_types application/json application/javascript text/plain text/css;
+map $http_upgrade $connection_upgrade { default upgrade; "" close; }
+# Illustrative access gate only, not a substitute for application authentication.
+map $cookie_panel_gate $auth_cookie { default 0; "REPLACE_WITH_RANDOM_GATE" 1; }
+map $arg_panel_gate $auth_query { default 0; "REPLACE_WITH_RANDOM_GATE" 1; }
+map "$auth_cookie$auth_query" $authorized { default 0; ~1 1; }
+map $arg_panel_gate $set_cookie_header {
+    default "";
+    "REPLACE_WITH_RANDOM_GATE" "panel_gate=REPLACE_WITH_RANDOM_GATE; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=31536000";
+}
+upstream remnawave { server 127.0.0.1:3000; }
+upstream subscription_gateway {
+    server 127.0.0.1:3020 max_fails=1 fail_timeout=5s;
+    keepalive 32;
+}
+upstream gateway_management { server 127.0.0.1:3021; keepalive 16; }
+limit_req_zone $binary_remote_addr zone=gateway_api:10m rate=20r/s;
+log_format subscription_safe '$remote_addr $request_method $status $request_time';
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name panel.example.com;
+    ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    access_log off;
+    add_header Set-Cookie $set_cookie_header;
+    location / {
+        if ($authorized = 0) { return 444; }
+        proxy_pass http://remnawave;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+        proxy_read_timeout 60s;
+    }
+    location ^~ /oauth2/ {
+        if ($arg_code = "") { return 444; }
+        if ($arg_state = "") { return 444; }
+        proxy_pass http://remnawave;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+    }
+}
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name sub.example.com sub-alt.example.com;
+    ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    gzip on;
+    access_log /var/log/nginx/access.log subscription_safe;
+    # Error logs may still contain request URI; restrict access and retention.
+    location / {
+        proxy_pass http://subscription_gateway;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 15s;
+        proxy_next_upstream off;
+        proxy_intercept_errors off;
+    }
+}
+server { listen 443 ssl default_server; server_name _; ssl_reject_handshake on; }
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name gateway-api.example.com;
+    ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    client_max_body_size 256k;
+    access_log /var/log/nginx/access.log subscription_safe;
+    location /api/v1/ {
+        # Optional: allow 203.0.113.10; deny all;
+        limit_req zone=gateway_api burst=40 nodelay;
+        limit_req_status 429;
+        proxy_pass http://gateway_management;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 10s;
+        proxy_intercept_errors off;
+        proxy_next_upstream off;
+    }
+    location / { return 404; }
+}
 ```
+
+</details>
 
 Test and apply: `nginx -t && nginx -s reload` (if Nginx runs in a container, run the same through `docker exec <nginx-container>`, for example `docker exec remnawave-nginx nginx -t`).
 
-Full fail-open and fail-closed configurations, a separate management API domain (`gateway-api.example.com` → `127.0.0.1:3021`, `/api/v1/` only), testing before the switch and rollback are in [Remnawave integration](en-integrate-remnawave); certificates in [TLS](en-integrate-tls).
+Testing before the switch, rollback and notes on the configurations are in [Remnawave integration](en-integrate-remnawave); certificates in [TLS](en-integrate-tls).
 
 ## Release files with `.env`
 
