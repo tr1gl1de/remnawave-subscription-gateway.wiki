@@ -217,6 +217,8 @@ docker inspect <контейнер-nginx> --format '{{range .Mounts}}{{.Source}}
 
 В строке с `.../conf.d/default.conf` (или с вашим `nginx.conf`) слева стоит путь на сервере. Сначала сделайте резервную копию: `cp -a nginx.conf nginx.conf.pre-gateway`.
 
+Если подписки в вашем `nginx.conf` идут через `upstream json { server 127.0.0.1:3010; }` (частая конфигурация Subscription Page), сразу переходите к [варианту с `upstream json`](#вариант-upstream-json) — там правки короче.
+
 **Что изменить.** Ниже разница между типичным `nginx.conf` Remnawave и тем же файлом после подключения шлюза в режиме fail-open (красные строки `-` удаляются, зелёные `+` добавляются; номера строк у вас будут другими):
 
 1. Upstream подписок: вместо одного `subscription_page` (`127.0.0.1:3010`) объявлен `subscription_gateway`: сначала шлюз `127.0.0.1:3020`, а Subscription Page (`3010`) оставлена запасным сервером (`backup`). Там же добавлены upstream `gateway_management` (порт управления `3021`) и зона `limit_req_zone gateway_api` для ограничения частоты запросов к API.
@@ -611,6 +613,178 @@ server {
 ```
 
 </details>
+
+#### Вариант: `upstream json`
+
+Частая конфигурация Subscription Page: Nginx работает в сети хоста, а домен подписок проксируется в `upstream json`:
+
+```nginx
+upstream json {
+    server 127.0.0.1:3010;
+}
+```
+
+Тогда блок `server` домена подписок почти не меняется, правки в трёх местах (домены и пути сертификата ниже — примеры, подставьте свои):
+
+1. **`upstream json`**: первым сервером становится шлюз `127.0.0.1:3020`, Subscription Page `127.0.0.1:3010` остаётся запасным (`backup`). Если шлюз недоступен, подписки продолжают работать напрямую, но без блокировок (fail-open). Для fail-closed уберите строку с `backup`.
+2. **`location /` домена подписок**: всё до `proxy_send_timeout` остаётся как было; `proxy_read_timeout 60s`, `proxy_intercept_errors on` и `error_page ... @redirect` заменяются короткими таймаутами, `proxy_next_upstream error timeout` и `proxy_intercept_errors off`. Блок `location @redirect` можно оставить — он просто перестаёт использоваться.
+3. **Новый `server` для API управления** (`gateway-api.example.com` → `127.0.0.1:3021`, только `/api/v1/`). Если ваш сертификат выпущен на `*.example.com`, используйте его же: проверить можно командой `openssl x509 -in fullchain.pem -noout -ext subjectAltName` (нужна строка `DNS:*.example.com`). Для домена API нужна DNS-запись на этот сервер и `MANAGEMENT_TRUSTED_HOSTS=gateway-api.example.com` в настройках шлюза.
+
+```diff
+--- a/nginx.conf
++++ b/nginx.conf
+@@ -3,7 +3,9 @@
+ map $http_upgrade $connection_upgrade { default upgrade; "" close; }
+
+ upstream json {
+-    server 127.0.0.1:3010;
++    server 127.0.0.1:3020 max_fails=1 fail_timeout=5s;
++    server 127.0.0.1:3010 backup;
++    keepalive 32;
+ }
+
+ server {
+@@ -28,9 +30,11 @@
+         proxy_set_header X-Forwarded-Host $host;
+         proxy_set_header X-Forwarded-Port $server_port;
+         proxy_send_timeout 60s;
+-        proxy_read_timeout 60s;
+-        proxy_intercept_errors on;
+-        error_page 400 404 500 502 @redirect;
++        proxy_connect_timeout 1s;
++        proxy_read_timeout 15s;
++        proxy_next_upstream error timeout;
++        proxy_next_upstream_tries 2;
++        proxy_intercept_errors off;
+     }
+
+     location @redirect {
+@@ -38,6 +42,36 @@
+     }
+ }
+
++server {
++    server_name gateway-api.example.com;
++    listen 443 ssl;
++    http2 on;
++
++    ssl_certificate "/etc/nginx/ssl/example.com/fullchain.pem";
++    ssl_certificate_key "/etc/nginx/ssl/example.com/privkey.pem";
++    ssl_trusted_certificate "/etc/nginx/ssl/example.com/fullchain.pem";
++
++    client_max_body_size 256k;
++
++    location /api/v1/ {
++        proxy_pass http://127.0.0.1:3021;
++        proxy_http_version 1.1;
++        proxy_set_header Host $host;
++        proxy_set_header Connection "";
++        proxy_set_header X-Real-IP $remote_addr;
++        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
++        proxy_set_header X-Forwarded-Proto $scheme;
++        proxy_connect_timeout 2s;
++        proxy_read_timeout 10s;
++        proxy_intercept_errors off;
++        proxy_next_upstream off;
++    }
++
++    location / {
++        return 404;
++    }
++}
++
+ server {
+     listen 443 ssl default_server;
+     server_name _;
+```
+
+<details><summary>Полный пример после изменений (`upstream json`)</summary>
+
+```nginx
+# A common Remnawave Subscription Page setup: Nginx on the host network, `upstream json`.
+# Only the parts that matter for the gateway are shown; keep your panel server blocks as they are.
+map $http_upgrade $connection_upgrade { default upgrade; "" close; }
+
+upstream json {
+    server 127.0.0.1:3020 max_fails=1 fail_timeout=5s;
+    server 127.0.0.1:3010 backup;
+    keepalive 32;
+}
+
+server {
+    server_name sub.example.com;
+    listen 443 ssl;
+    http2 on;
+    gzip on;
+
+    ssl_certificate "/etc/nginx/ssl/example.com/fullchain.pem";
+    ssl_certificate_key "/etc/nginx/ssl/example.com/privkey.pem";
+    ssl_trusted_certificate "/etc/nginx/ssl/example.com/fullchain.pem";
+
+    location / {
+        proxy_http_version 1.1;
+        proxy_pass http://json;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+        proxy_send_timeout 60s;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 15s;
+        proxy_next_upstream error timeout;
+        proxy_next_upstream_tries 2;
+        proxy_intercept_errors off;
+    }
+
+    location @redirect {
+        return 444;
+    }
+}
+
+server {
+    server_name gateway-api.example.com;
+    listen 443 ssl;
+    http2 on;
+
+    ssl_certificate "/etc/nginx/ssl/example.com/fullchain.pem";
+    ssl_certificate_key "/etc/nginx/ssl/example.com/privkey.pem";
+    ssl_trusted_certificate "/etc/nginx/ssl/example.com/fullchain.pem";
+
+    client_max_body_size 256k;
+
+    location /api/v1/ {
+        proxy_pass http://127.0.0.1:3021;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 10s;
+        proxy_intercept_errors off;
+        proxy_next_upstream off;
+    }
+
+    location / {
+        return 404;
+    }
+}
+
+server {
+    listen 443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}
+```
+
+</details>
+
+Порядок: резервная копия `nginx.conf` → `docker compose up -d` шлюза и `curl -fsS http://127.0.0.1:3021/readyz` → проверка своей подписки через шлюз `curl -sS -o /dev/null -w '%{http_code}\n' -H 'User-Agent: Happ/1.0' http://127.0.0.1:3020/<shortUuid>` (ожидается `200`) → правки → `nginx -t && nginx -s reload`. Откат: верните копию `nginx.conf.pre-gateway` и снова `nginx -t && nginx -s reload`.
 
 Проверьте и примените: `nginx -t && nginx -s reload` (если Nginx работает в контейнере, выполните то же через `docker exec <контейнер-nginx>`, например `docker exec remnawave-nginx nginx -t`).
 
