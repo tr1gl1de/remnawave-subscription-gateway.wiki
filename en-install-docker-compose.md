@@ -1,18 +1,191 @@
 # Install with Docker Compose
 
-A complete step-by-step installation of the gateway as its own Compose stack: the gateway, PostgreSQL and Valkey. Only Docker with Compose is required; no Rust toolchain and no source checkout. The stack is independent of the Remnawave compose project and only joins its Docker network to reach the Subscription Page.
+The gateway runs as its own Compose stack (gateway, PostgreSQL, Valkey) next to Remnawave and joins the Remnawave network to reach the Subscription Page. Only Docker with Compose is required.
+
+Two ways:
+
+- **[Ready-to-copy `docker-compose.yml`](#ready-to-copy-docker-composeyml)**: one file, image already filled in, no `.env`. Copy it, set the password and domain, start it, then [switch the Remnawave Nginx](#4-switch-the-remnawave-nginx-to-the-gateway).
+- **[Release files with `.env`](#release-files-with-env)**: the release's compose file and `.env`, every setting in `.env`. Easier to upgrade.
+
+## Ready-to-copy `docker-compose.yml`
 
 > **Warning**
 >
-> No stable release has been published yet. The "latest release" download links below start working after the first `v*.*.*` release. Until then use the files from the `dev` branch (see [Before the first stable release](#before-the-first-stable-release)); the `dev` image is for testing only.
+> There is no stable release yet, so the example uses the `:dev` image, for testing only. After the first release this example pins the latest version number.
 
-## Prerequisites
+```yaml
+# Remnawave Subscription Gateway: ready-to-copy, self-contained compose file (no .env needed).
+#
+# 1. Save as /opt/subscription-gateway/docker-compose.yml
+# 2. Generate the database password (replaces both CHANGE_ME_DB_PASSWORD placeholders):
+#      sed -i "s/CHANGE_ME_DB_PASSWORD/$(openssl rand -hex 32)/g" docker-compose.yml
+# 3. Replace gateway-api.example.com with your management API domain and check the
+#    Remnawave values marked "Remnawave" below.
+# 4. docker compose up -d
+#
+# Pin a released version in production (the release checklist keeps this tag current).
+# Never run `docker compose down -v` on an installation with data: it deletes the volumes.
+# Every variable: docs/configure/environment.md
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: {max-size: 20m, max-file: '3'}
+
+services:
+  gateway:
+    image: ghcr.io/tr1gl1de/remnawave-subscription-gateway:dev
+    restart: unless-stopped
+    <<: *logging
+    environment:
+      BIND_HOST: 0.0.0.0
+      SUBSCRIPTION_PORT: 3020
+      MANAGEMENT_PORT: 3021
+      DATABASE_URL: postgresql://gateway:CHANGE_ME_DB_PASSWORD@postgres:5432/gateway
+      REDIS_URL: redis://valkey:6379/0
+      # Remnawave: the Subscription Page container on the Remnawave network.
+      REMNAWAVE_SUBSCRIPTION_URL: http://remnawave-subscription-page:3010
+      # Remnawave: the same value as CUSTOM_SUB_PREFIX, if you set one; empty otherwise.
+      SUBSCRIPTION_PATH_PREFIX: ''
+      # Host names Nginx uses for the management API (loopback is always allowed).
+      MANAGEMENT_TRUSTED_HOSTS: gateway-api.example.com
+      # true: proxy to Remnawave when storage is down; false: answer 503.
+      FAIL_OPEN_ENABLED: 'true'
+      AUTO_MIGRATE: 'true'
+      LOG_LEVEL: info
+    # Loopback only: Nginx on the host reaches these.
+    ports: ['127.0.0.1:3020:3020', '127.0.0.1:3021:3021']
+    networks: [gateway-private, remnawave-network]
+    # No depends_on on purpose: the gateway serves (fail-open/closed) even when storage is down.
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', '-o', '/dev/null', 'http://127.0.0.1:3021/healthz']
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+
+  postgres:
+    image: postgres:18.6
+    restart: unless-stopped
+    <<: *logging
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_DB: gateway
+      POSTGRES_PASSWORD: CHANGE_ME_DB_PASSWORD
+      TZ: UTC
+    volumes: [pg-data:/var/lib/postgresql]
+    networks: [gateway-private]
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'gateway', '-d', 'gateway']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  valkey:
+    image: valkey/valkey:9.1.2-alpine
+    restart: unless-stopped
+    <<: *logging
+    command: ['valkey-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory', '64mb', '--maxmemory-policy', 'allkeys-lru']
+    volumes: [valkey-data:/data]
+    networks: [gateway-private]
+    healthcheck:
+      test: ['CMD', 'valkey-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+networks:
+  gateway-private: {internal: true}
+  # Remnawave: the existing Remnawave network (check with `docker network ls`).
+  remnawave-network:
+    external: true
+    name: remnawave-network
+
+volumes:
+  pg-data:
+  valkey-data:
+```
+
+### 1. Save the file and set the password
+
+```bash
+mkdir -p /opt/subscription-gateway && cd /opt/subscription-gateway
+curl -fsSL -o docker-compose.yml \
+  https://raw.githubusercontent.com/tr1gl1de/remnawave-subscription-gateway/dev/deploy/docker-compose.example.yml
+# One random password goes into both DATABASE_URL and POSTGRES_PASSWORD:
+sed -i "s/CHANGE_ME_DB_PASSWORD/$(openssl rand -hex 32)/g" docker-compose.yml
+chmod 600 docker-compose.yml
+```
+
+Or copy the file above into `/opt/subscription-gateway/docker-compose.yml` and run the same `sed` command.
+
+### 2. Check the Remnawave values
+
+Lines that depend on your Remnawave installation are marked with a `Remnawave` comment:
+
+| Setting | Value | How to check |
+|---|---|---|
+| `REMNAWAVE_SUBSCRIPTION_URL` | the Subscription Page container on the Remnawave network, usually `http://remnawave-subscription-page:3010` | `docker ps --format '{{.Names}}' \| grep subscription` |
+| `SUBSCRIPTION_PATH_PREFIX` | the same value as `CUSTOM_SUB_PREFIX` in Remnawave's `.env`; empty if unset | `grep CUSTOM_SUB_PREFIX /opt/remnawave/.env` (your installation path) |
+| `networks.remnawave-network.name` | the Remnawave Docker network, usually `remnawave-network` | `docker network ls \| grep remnawave` |
+| `MANAGEMENT_TRUSTED_HOSTS` | your management API domain instead of `gateway-api.example.com` | — |
+
+`FAIL_OPEN_ENABLED` sets the behaviour when storage is down: `true` proxies to Remnawave, `false` answers `503` (see [Outage policy](en-configure-outage-policy)). Other variables can be added under `environment:`; see [Environment](en-configure-environment).
+
+### 3. Start and check
+
+```bash
+docker compose config -q && docker compose up -d
+docker compose ps
+curl -fsS http://127.0.0.1:3021/healthz     # liveness
+curl -fsS http://127.0.0.1:3021/readyz      # JSON: schemaReady, managementReady
+docker compose exec gateway gateway token:create   # management API token, shown once
+```
+
+Migrations run automatically at start. Never run `docker compose down -v` on an installation with data: it deletes the volumes.
+
+### 4. Switch the Remnawave Nginx to the gateway
+
+Remnawave itself (panel, nodes, Subscription Page) does not change, and users keep their subscription URLs. Only Nginx changes: the subscription domain is proxied to the gateway (`127.0.0.1:3020`), with the Subscription Page as the backup server.
+
+Back up the Nginx configuration and replace the subscription upstream:
+
+```nginx
+# before
+upstream subscription_page { server 127.0.0.1:3010; keepalive 32; }
+
+# after: gateway first, Subscription Page as backup (fail-open mode)
+upstream subscription_gateway {
+    server 127.0.0.1:3020 max_fails=1 fail_timeout=5s;
+    server 127.0.0.1:3010 backup;
+    keepalive 32;
+}
+```
+
+and in the subscription domain's `location`:
+
+```nginx
+proxy_pass http://subscription_gateway;    # was: http://subscription_page
+proxy_connect_timeout 1s;
+proxy_read_timeout 15s;
+proxy_next_upstream error timeout;
+proxy_next_upstream_tries 2;
+proxy_intercept_errors off;
+```
+
+Test and apply: `nginx -t && nginx -s reload` (if Nginx runs in a container, run the same through `docker exec <nginx-container>`, for example `docker exec remnawave-nginx nginx -t`).
+
+Full fail-open and fail-closed configurations, a separate management API domain (`gateway-api.example.com` → `127.0.0.1:3021`, `/api/v1/` only), testing before the switch and rollback are in [Remnawave integration](en-integrate-remnawave); certificates in [TLS](en-integrate-tls).
+
+## Release files with `.env`
+
+### Prerequisites
 
 - Docker with the Compose plugin.
 - A running Remnawave installation whose Docker network you can see in `docker network ls` (by default `remnawave-network`).
 - A domain for the management API (for example `gateway-api.example.com`), see [TLS](en-integrate-tls).
 
-## 1. Download the release files
+### 1. Download the release files
 
 After the first stable release the release assets are always available under fixed names at `https://github.com/tr1gl1de/remnawave-subscription-gateway/releases/latest/download/`:
 
@@ -34,7 +207,7 @@ tar -xzf remnawave-subscription-gateway.tar.gz --strip-components=1
 
 If you only need the two files, download `docker-compose.yml` and `.env.example` the same way instead of the bundle, then run the same `sha256sum` check.
 
-### Before the first stable release
+#### Before the first stable release
 
 Take the files from the `dev` branch and use the `dev` image. This is for testing only:
 
@@ -47,7 +220,7 @@ curl -fsSLO "$BASE/.env.example"
 
 Then set `GATEWAY_IMAGE=ghcr.io/tr1gl1de/remnawave-subscription-gateway:dev` in `.env`. Never use `dev` or `sha-*` tags in production.
 
-## 2. Configure `.env`
+### 2. Configure `.env`
 
 ```bash
 cp .env.example .env && chmod 600 .env
@@ -63,7 +236,7 @@ Check that the Remnawave network exists under the name set in `REMNAWAVE_NETWORK
 docker network ls | grep remnawave-network
 ```
 
-### `docker-compose.yml`
+#### `docker-compose.yml`
 
 ```yaml
 # Remnawave Subscription Gateway: independent stack, separate from the Remnawave compose.
@@ -141,7 +314,7 @@ volumes:
   valkey-data:
 ```
 
-### `.env.example`
+#### `.env.example`
 
 ```bash
 # Remnawave Subscription Gateway: copy to .env (chmod 600) and edit. Never commit .env.
@@ -220,7 +393,7 @@ MANAGEMENT_TRUSTED_HOSTS=gateway-api.example.com
 # BIND_HOST=0.0.0.0   SUBSCRIPTION_PORT=3020   MANAGEMENT_PORT=3021
 ```
 
-## 3. Start
+### 3. Start
 
 ```bash
 docker compose config -q && docker compose up -d
@@ -231,7 +404,7 @@ The gateway listens on loopback only: subscription port `3020`, management port 
 
 Never run `docker compose down -v` on an installation with data: it deletes the volumes.
 
-## 4. Check health and create a token
+### 4. Check health and create a token
 
 ```bash
 curl -fsS http://127.0.0.1:3021/healthz     # liveness
@@ -241,7 +414,7 @@ docker compose exec gateway gateway token:create     # skip if MANAGEMENT_API_TO
 
 See [Health and metrics](en-operate-health) for the meaning of the readiness fields and [Authentication](en-api-authentication) for tokens. Remove `MANAGEMENT_API_TOKEN` from `.env` after the first start: it only initializes an empty installation.
 
-## Next steps
+### Next steps
 
 - Route traffic through Nginx and expose the management API: [Remnawave integration](en-integrate-remnawave) and [TLS](en-integrate-tls).
 - Pin a version, upgrade, back up and roll back: [Upgrades](en-operate-upgrades).
