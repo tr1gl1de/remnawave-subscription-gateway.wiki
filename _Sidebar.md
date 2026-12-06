@@ -12,6 +12,7 @@
 - **API**
   - [API управления](api)
   - [Аутентификация](api-authentication)
+  - [Справочник OpenAPI](https://tr1gl1de.github.io/remnawave-subscription-gateway/openapi/)
 - **Совместимость**
   - [Совместимость](compatibility)
 - **Эксплуатация**
@@ -43,6 +44,7 @@
 - **API**
   - [Management API](en-api)
   - [Authentication](en-api-authentication)
+  - [OpenAPI reference](https://tr1gl1de.github.io/remnawave-subscription-gateway/openapi/)
 - **Compatibility**
   - [Compatibility](en-compatibility)
 - **Operate**
